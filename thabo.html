@@ -3,11 +3,16 @@ import json
 import base64
 import csv
 import os
+from datetime import datetime
+from packaging import version
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
 
 # ===== CONFIG =====
 HOST = "github.azure.cloud.radiotub"
 ORG = "department"   # adjust if needed
-REPORT = "malware_report.csv"
+CSV_REPORT = "malware_report.csv"
+PDF_REPORT = "malware_report.pdf"
 
 AFFECTED_PACKAGES = [
     "ansi-regex@6.21",
@@ -47,9 +52,9 @@ def get_repos(org):
         r = requests.get(url, headers=headers)
         r.raise_for_status()
         repos.extend(r.json())
-        # handle pagination
         url = r.links.get("next", {}).get("url")
-    return [repo["name"] for repo in repos if "-ui" in repo["name"]]
+    # Only repos containing "-ui" but not ending with "-config"
+    return [repo["name"] for repo in repos if "-ui" in repo["name"] and not repo["name"].endswith("-config")]
 
 # ===== FETCH package.json =====
 def get_package_json(org, repo):
@@ -60,21 +65,37 @@ def get_package_json(org, repo):
     content = base64.b64decode(r.json()["content"]).decode("utf-8")
     return json.loads(content)
 
+# ===== VERSION CHECK =====
+def is_vulnerable(installed, vulnerable):
+    """Return True if installed version is <= vulnerable version"""
+    try:
+        return version.parse(installed) <= version.parse(vulnerable)
+    except Exception:
+        return False
+
 # ===== MAIN =====
 def main():
+    scan_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     repos = get_repos(ORG)
-    print(f"🔍 Found {len(repos)} repos with '-ui'")
+    print(f"🔍 Found {len(repos)} repos with '-ui' (excluding -config)")
 
-    with open(REPORT, "w", newline="") as csvfile:
+    summary = {"affected": 0, "not_affected": 0, "no_package": 0}
+
+    # --- Write CSV ---
+    with open(CSV_REPORT, "w", newline="") as csvfile:
         writer = csv.writer(csvfile)
+        writer.writerow([f"Scan Date: {scan_date}"])
         writer.writerow(["Repository", "Affected", "PackagesFound"])
 
+        results = []
         for repo in repos:
             print(f"Checking {repo} ...")
             pkg_json = get_package_json(ORG, repo)
 
             if not pkg_json:
                 writer.writerow([repo, "NO_PACKAGE_JSON", ""])
+                results.append((repo, "NO_PACKAGE_JSON", []))
+                summary["no_package"] += 1
                 continue
 
             deps = pkg_json.get("dependencies", {})
@@ -82,16 +103,45 @@ def main():
 
             affected = []
             for pkg in AFFECTED_PACKAGES:
-                name, version = pkg.split("@", 1)
-                if deps.get(name) == version or dev_deps.get(name) == version:
-                    affected.append(pkg)
+                name, vuln_ver = pkg.split("@", 1)
+                installed = deps.get(name) or dev_deps.get(name)
+                if installed and is_vulnerable(installed, vuln_ver):
+                    affected.append(f"{name}@{installed} (≤ {vuln_ver})")
 
             if affected:
-                writer.writerow([repo, "YES", " ".join(affected)])
+                writer.writerow([repo, "YES", " | ".join(affected)])
+                results.append((repo, "YES", affected))
+                summary["affected"] += 1
             else:
                 writer.writerow([repo, "NO", ""])
+                results.append((repo, "NO", []))
+                summary["not_affected"] += 1
 
-    print(f"\n✅ Report generated: {REPORT}")
+    # --- Write PDF ---
+    c = canvas.Canvas(PDF_REPORT, pagesize=A4)
+    width, height = A4
+
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, height - 50, f"Malware Scan Report - {scan_date}")
+
+    c.setFont("Helvetica", 12)
+    c.drawString(50, height - 80, f"Total repos scanned: {len(repos)}")
+    c.drawString(50, height - 100, f"Affected: {summary['affected']}")
+    c.drawString(50, height - 120, f"Not affected: {summary['not_affected']}")
+    c.drawString(50, height - 140, f"No package.json: {summary['no_package']}")
+
+    y = height - 180
+    for repo, status, pkgs in results:
+        if y < 100:  # new page if space runs out
+            c.showPage()
+            y = height - 50
+        c.drawString(50, y, f"{repo}: {status} {', '.join(pkgs) if pkgs else ''}")
+        y -= 20
+
+    c.save()
+
+    print(f"\n✅ Reports generated: {CSV_REPORT}, {PDF_REPORT}")
+    print(f"Summary: {summary}")
 
 if __name__ == "__main__":
     main()
