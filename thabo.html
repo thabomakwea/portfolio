@@ -1,147 +1,135 @@
-import requests
-import json
-import base64
-import csv
-import os
-from datetime import datetime
-from packaging import version
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
+// malware-scan.js
+import { Octokit } from "@octokit/core";
+import fs from "fs";
+import { jsPDF } from "jspdf";
+import { parse } from "json2csv";
 
-# ===== CONFIG =====
-HOST = "github.azure.cloud.radiotub"
-ORG = "department"   # adjust if needed
-CSV_REPORT = "malware_report.csv"
-PDF_REPORT = "malware_report.pdf"
+// --- CONFIG ---
+const HOST = "github.azure.cloud.radiotub";
+const ORG = "department";
+const REPORT_CSV = "malware_report.csv";
+const REPORT_PDF = "malware_report.pdf";
 
-AFFECTED_PACKAGES = [
-    "ansi-regex@6.21",
-    "ansi-styles@6.2.2",
-    "backlash@0.2.1",
-    "chalk@5.6.1",
-    "chalk-template@1.1.1",
-    "color@5.0.1",
-    "color-convert@3.1.1",
-    "color-name@2.0.1",
-    "color-string@2.1.1",
-    "debug@4.2.2",
-    "error-ex@1.3.3",
-    "has-ansi@6.0.1",
-    "is-arrayish@0.3.3",
-    "photo-tinker-wc@0.1.87",
-    "simple-swizzle@0.2.3",
-    "slice-ansi@7.1.1",
-    "slice-strip@7.1.1",
-    "supports-color@10.2.1",
-    "supports-hyperlinks@4.1.1",
-    "wrap-ansi@9.0.1",
-]
+// Packages to check (supporting lower versions too)
+const AFFECTED_PACKAGES = [
+  { name: "ansi-regex", version: "6.21" },
+  { name: "ansi-styles", version: "6.2.2" },
+  { name: "backlash", version: "0.2.1" },
+  { name: "chalk", version: "5.6.1" },
+  { name: "chalk-template", version: "1.1.1" },
+  { name: "color", version: "5.0.1" },
+  { name: "color-convert", version: "3.1.1" },
+  { name: "color-name", version: "2.0.1" },
+  { name: "color-string", version: "2.1.1" },
+  { name: "debug", version: "4.2.2" },
+  { name: "error-ex", version: "1.3.3" },
+  { name: "has-ansi", version: "6.0.1" },
+  { name: "is-arrayish", version: "0.3.3" },
+  { name: "photo-tinker-wc", version: "0.1.87" },
+  { name: "simple-swizzle", version: "0.2.3" },
+  { name: "slice-ansi", version: "7.1.1" },
+  { name: "slice-strip", version: "7.1.1" },
+  { name: "supports-color", version: "10.2.1" },
+  { name: "supports-hyperlinks", version: "4.1.1" },
+  { name: "wrap-ansi", version: "9.0.1" }
+];
 
-# ===== AUTH =====
-TOKEN = os.getenv("GH_TOKEN")
-if not TOKEN:
-    raise SystemExit("❌ Please set GH_TOKEN environment variable with your GitHub token")
+// --- AUTH ---
+const token = process.env.GH_TOKEN;
+if (!token) {
+  console.error("❌ Please set GH_TOKEN environment variable");
+  process.exit(1);
+}
 
-headers = {"Authorization": f"token {TOKEN}", "Accept": "application/vnd.github.v3+json"}
+const octokit = new Octokit({
+  auth: token,
+  baseUrl: `https://${HOST}/api/v3` // Enterprise GitHub
+});
 
-# ===== FETCH REPOS =====
-def get_repos(org):
-    url = f"https://{HOST}/api/v3/orgs/{org}/repos?per_page=200"
-    repos = []
-    while url:
-        r = requests.get(url, headers=headers)
-        r.raise_for_status()
-        repos.extend(r.json())
-        url = r.links.get("next", {}).get("url")
-    # Only repos containing "-ui" but not ending with "-config"
-    return [repo["name"] for repo in repos if "-ui" in repo["name"] and not repo["name"].endswith("-config")]
+// --- Helper: decode base64 content ---
+function decodeBase64(content) {
+  return Buffer.from(content, "base64").toString("utf-8");
+}
 
-# ===== FETCH package.json =====
-def get_package_json(org, repo):
-    url = f"https://{HOST}/api/v3/repos/{org}/{repo}/contents/package.json"
-    r = requests.get(url, headers=headers)
-    if r.status_code != 200:
-        return None
-    content = base64.b64decode(r.json()["content"]).decode("utf-8")
-    return json.loads(content)
+// --- Scan repos ---
+async function scanRepos() {
+  let results = [];
+  let affectedCount = 0;
 
-# ===== VERSION CHECK =====
-def is_vulnerable(installed, vulnerable):
-    """Return True if installed version is <= vulnerable version"""
-    try:
-        return version.parse(installed) <= version.parse(vulnerable)
-    except Exception:
-        return False
+  console.log("🔍 Fetching repositories...");
 
-# ===== MAIN =====
-def main():
-    scan_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    repos = get_repos(ORG)
-    print(f"🔍 Found {len(repos)} repos with '-ui' (excluding -config)")
+  const { data: repos } = await octokit.request("GET /orgs/{org}/repos", {
+    org: ORG,
+    per_page: 200
+  });
 
-    summary = {"affected": 0, "not_affected": 0, "no_package": 0}
+  const uiRepos = repos
+    .map(r => r.name)
+    .filter(name => name.endsWith("-ui") && !name.endsWith("-config"));
 
-    # --- Write CSV ---
-    with open(CSV_REPORT, "w", newline="") as csvfile:
-        writer = csv.writer(csvfile)
-        writer.writerow([f"Scan Date: {scan_date}"])
-        writer.writerow(["Repository", "Affected", "PackagesFound"])
+  for (const repo of uiRepos) {
+    console.log(`📦 Checking ${repo}...`);
 
-        results = []
-        for repo in repos:
-            print(f"Checking {repo} ...")
-            pkg_json = get_package_json(ORG, repo)
+    try {
+      const { data: pkgJson } = await octokit.request(
+        "GET /repos/{org}/{repo}/contents/package.json",
+        { org: ORG, repo }
+      );
 
-            if not pkg_json:
-                writer.writerow([repo, "NO_PACKAGE_JSON", ""])
-                results.append((repo, "NO_PACKAGE_JSON", []))
-                summary["no_package"] += 1
-                continue
+      const packageContent = decodeBase64(pkgJson.content);
+      const packageData = JSON.parse(packageContent);
 
-            deps = pkg_json.get("dependencies", {})
-            dev_deps = pkg_json.get("devDependencies", {})
+      let found = [];
+      for (const { name, version } of AFFECTED_PACKAGES) {
+        const depVersion =
+          packageData.dependencies?.[name] ||
+          packageData.devDependencies?.[name];
 
-            affected = []
-            for pkg in AFFECTED_PACKAGES:
-                name, vuln_ver = pkg.split("@", 1)
-                installed = deps.get(name) or dev_deps.get(name)
-                if installed and is_vulnerable(installed, vuln_ver):
-                    affected.append(f"{name}@{installed} (≤ {vuln_ver})")
+        if (depVersion && depVersion <= version) {
+          found.push(`${name}@${depVersion}`);
+        }
+      }
 
-            if affected:
-                writer.writerow([repo, "YES", " | ".join(affected)])
-                results.append((repo, "YES", affected))
-                summary["affected"] += 1
-            else:
-                writer.writerow([repo, "NO", ""])
-                results.append((repo, "NO", []))
-                summary["not_affected"] += 1
+      if (found.length > 0) {
+        affectedCount++;
+        results.push({ repo, affected: "YES", packages: found.join(" ") });
+      } else {
+        results.push({ repo, affected: "NO", packages: "" });
+      }
+    } catch (err) {
+      results.push({ repo, affected: "NO_PACKAGE_JSON", packages: "" });
+    }
+  }
 
-    # --- Write PDF ---
-    c = canvas.Canvas(PDF_REPORT, pagesize=A4)
-    width, height = A4
+  // --- Save CSV ---
+  const csv = parse(results);
+  fs.writeFileSync(REPORT_CSV, csv);
 
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(50, height - 50, f"Malware Scan Report - {scan_date}")
+  // --- Save PDF ---
+  const doc = new jsPDF();
+  const date = new Date().toLocaleString();
+  doc.setFontSize(14);
+  doc.text(`Malware Scan Report - ${date}`, 10, 10);
+  doc.setFontSize(10);
 
-    c.setFont("Helvetica", 12)
-    c.drawString(50, height - 80, f"Total repos scanned: {len(repos)}")
-    c.drawString(50, height - 100, f"Affected: {summary['affected']}")
-    c.drawString(50, height - 120, f"Not affected: {summary['not_affected']}")
-    c.drawString(50, height - 140, f"No package.json: {summary['no_package']}")
+  results.forEach((r, i) => {
+    doc.text(
+      `${i + 1}. Repo: ${r.repo} | Affected: ${r.affected} | Packages: ${
+        r.packages || "-"
+      }`,
+      10,
+      20 + i * 6
+    );
+  });
 
-    y = height - 180
-    for repo, status, pkgs in results:
-        if y < 100:  # new page if space runs out
-            c.showPage()
-            y = height - 50
-        c.drawString(50, y, f"{repo}: {status} {', '.join(pkgs) if pkgs else ''}")
-        y -= 20
+  doc.text(
+    `\n\nSummary: ${affectedCount} / ${results.length} repos affected`,
+    10,
+    30 + results.length * 6
+  );
+  doc.save(REPORT_PDF);
 
-    c.save()
+  console.log(`✅ Reports generated: ${REPORT_CSV}, ${REPORT_PDF}`);
+}
 
-    print(f"\n✅ Reports generated: {CSV_REPORT}, {PDF_REPORT}")
-    print(f"Summary: {summary}")
-
-if __name__ == "__main__":
-    main()
+scanRepos().catch(console.error);
